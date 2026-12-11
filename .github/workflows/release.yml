@@ -1,0 +1,29 @@
+name: Release SiYuan Plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build index.js and package.zip
+        run: |
+          cat src/ascii_sharks_engine.js > index.js
+          printf '\n' >> index.js
+          cat src/plugin.js >> index.js
+          node --check index.js
+          zip -r package.zip plugin.json index.js README.md icon.png preview.png LICENSE docs
+      - name: Upload package.zip to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: package.zip
