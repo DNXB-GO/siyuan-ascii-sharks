@@ -46,3 +46,13 @@
 
 - 本插件的 ASCII 鲨鱼物理模拟与字符栅格渲染引擎基于开源项目 [stackedlol/ascii-sharks](https://github.com/stackedlol/ascii-sharks)（MIT License）适配改造。
 - 本项目同样采用 [MIT License](./LICENSE) 开源发布。
+
+---
+
+## 赞赏支持
+
+如果这群小鲨鱼陪你写笔记时带来了一点好心情，欢迎投喂一条小鱼干 🐟
+
+<p align="center">
+  <img src="./docs/donate-wechat.jpg" width="220" alt="微信赞赏码" />
+</p>
