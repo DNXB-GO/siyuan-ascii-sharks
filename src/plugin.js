@@ -138,28 +138,40 @@ class AsciiSharksPlugin extends Plugin {
 
     const makeRangeRow = (key, min, max, step, val, unit, onChange) => {
       const wrap = document.createElement('div');
-      wrap.className = 'fn__flex fn__flex-center';
-      wrap.style.gap = '10px';
+      wrap.className = 'fn__size200';
+      wrap.style.display = 'flex';
+      wrap.style.flexDirection = 'column';
+      wrap.style.alignItems = 'stretch';
+      wrap.style.gap = '2px';
+      wrap.style.flexShrink = '0';
+
+      const label = document.createElement('div');
+      label.style.fontSize = '12px';
+      label.style.lineHeight = '1.2';
+      label.style.textAlign = 'center';
+      label.style.fontWeight = '600';
+      label.style.fontVariantNumeric = 'tabular-nums';
+      label.style.color = 'var(--b3-theme-on-surface)';
+      label.textContent = `${val}${unit}`;
+
       const input = document.createElement('input');
       input.type = 'range';
-      input.className = 'b3-slider fn__size200';
+      input.className = 'b3-slider';
+      input.style.width = '100%';
+      input.style.boxSizing = 'border-box';
       input.min = String(min);
       input.max = String(max);
       input.step = String(step);
       input.value = String(val);
-      const label = document.createElement('span');
-      label.style.minWidth = '48px';
-      label.style.textAlign = 'right';
-      label.style.fontVariantNumeric = 'tabular-nums';
-      label.textContent = `${val}${unit}`;
+
       input.addEventListener('input', () => {
         const n = Number(input.value);
         label.textContent = `${n}${unit}`;
         onChange(n);
       });
       controls[key] = { set: (v) => { input.value = String(v); label.textContent = `${v}${unit}`; } };
-      wrap.appendChild(input);
       wrap.appendChild(label);
+      wrap.appendChild(input);
       return wrap;
     };
 

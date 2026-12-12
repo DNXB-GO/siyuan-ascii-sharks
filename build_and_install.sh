@@ -29,5 +29,6 @@ if [[ "${1:-}" != "--zip-only" ]]; then
   cp "$ROOT_DIR/icon.png" "$TARGET_DIR/icon.png"
   cp "$ROOT_DIR/preview.png" "$TARGET_DIR/preview.png"
   cp "$ROOT_DIR/LICENSE" "$TARGET_DIR/LICENSE"
+  cp -R "$ROOT_DIR/docs" "$TARGET_DIR/docs"
   echo "[siyuan-ascii-sharks] Copied real files to $TARGET_DIR"
 fi
