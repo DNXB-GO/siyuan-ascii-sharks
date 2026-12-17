@@ -2516,25 +2516,1293 @@ class OceanEngine {
 })();
 
 /*
+ * Pure settings model shared by the SiYuan plugin and its tests.
+ * Appearance values and sync preferences deliberately normalize independently.
+ */
+(function (root) {
+  const SYNC_DEFAULT_PORT = 47621;
+  const SYNC_DEFAULT_URL = 'http://127.0.0.1:47621/sync';
+  const SYNC_ROLES = ['auto', 'client', 'server'];
+  const APPEARANCE_KEYS = ['sharkCount', 'fishCount', 'cellWidth', 'fps', 'opacity', 'paperOpacity'];
+  const DEFAULT_APPEARANCE = Object.freeze({
+    sharkCount: 5,
+    fishCount: 95,
+    cellWidth: 8,
+    fps: 60,
+    opacity: 94,
+    paperOpacity: 84,
+  });
+  const DEFAULT_SYNC = Object.freeze({
+    syncEnabled: false,
+    syncRole: 'auto',
+    syncUrl: SYNC_DEFAULT_URL,
+    syncListenPort: SYNC_DEFAULT_PORT,
+  });
+  const DEFAULT_CONFIG = Object.freeze({ ...DEFAULT_APPEARANCE, ...DEFAULT_SYNC });
+
+  function clampNumber(value, lo, hi, fallback) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(lo, Math.min(hi, n));
+  }
+
+  function normalizeAppearanceConfig(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    return {
+      sharkCount: Math.round(clampNumber(src.sharkCount, 1, 8, DEFAULT_APPEARANCE.sharkCount)),
+      fishCount: Math.round(clampNumber(src.fishCount, 0, 200, DEFAULT_APPEARANCE.fishCount)),
+      cellWidth: Math.round(clampNumber(src.cellWidth, 6, 14, DEFAULT_APPEARANCE.cellWidth)),
+      fps: [15, 30, 60].includes(Number(src.fps)) ? Number(src.fps) : DEFAULT_APPEARANCE.fps,
+      opacity: Math.round(clampNumber(src.opacity, 30, 100, DEFAULT_APPEARANCE.opacity)),
+      paperOpacity: Math.round(clampNumber(src.paperOpacity, 40, 98, DEFAULT_APPEARANCE.paperOpacity)),
+    };
+  }
+
+  /** Accept only a plain loopback HTTP endpoint ending in /sync. */
+  function normalizeSyncUrl(value) {
+    if (typeof value !== 'string' || !value.trim()) return null;
+    let url;
+    try {
+      url = new URL(value.trim());
+    } catch (_) {
+      return null;
+    }
+    if (url.protocol !== 'http:' || url.username || url.password || url.search || url.hash) return null;
+    const host = url.hostname.toLowerCase();
+    const loopbackIpv4 = /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+      && host.split('.').every(part => Number(part) <= 255);
+    if (host !== 'localhost' && host !== '[::1]' && !loopbackIpv4) return null;
+    if (url.pathname !== '/sync' && url.pathname !== '/sync/') return null;
+    url.pathname = '/sync';
+    return url.href;
+  }
+
+  function normalizeSyncPort(value) {
+    if (value === '' || value === null || value === undefined) return SYNC_DEFAULT_PORT;
+    const number = Number(value);
+    if (!Number.isFinite(number)) return SYNC_DEFAULT_PORT;
+    return Math.round(clampNumber(number, 1024, 65535, SYNC_DEFAULT_PORT));
+  }
+
+  function syncUrlForPort(port) {
+    return `http://127.0.0.1:${port}/sync`;
+  }
+
+  /*
+   * v1.1 used syncEnabled=true to join the theme daemon. v1.2 used
+   * syncMode=off/client/server. The current model remembers the chosen role
+   * independently of the on/off switch, like the DSH implementation.
+   */
+  function normalizeSyncPreferences(src) {
+    const value = src && typeof src === 'object' ? src : {};
+    const legacyRole = value.syncMode === 'client' || value.syncMode === 'server' ? value.syncMode : null;
+    const enabled = value.syncEnabled === true || legacyRole !== null;
+    let role = SYNC_ROLES.includes(value.syncRole) ? value.syncRole : 'auto';
+    if (value.syncEnabled !== true && legacyRole !== null) role = legacyRole;
+    return {
+      syncEnabled: enabled,
+      syncRole: role,
+      syncUrl: normalizeSyncUrl(value.syncUrl) || SYNC_DEFAULT_URL,
+      syncListenPort: normalizeSyncPort(value.syncListenPort),
+    };
+  }
+
+  function normalizeConfig(raw) {
+    return { ...normalizeAppearanceConfig(raw), ...normalizeSyncPreferences(raw) };
+  }
+
+  function validateSyncSettings(config) {
+    if (!config.syncEnabled) return null;
+    if (config.syncRole === 'client' && !normalizeSyncUrl(config.syncUrl)) return 'invalidUrl';
+    if (config.syncRole === 'server') {
+      const port = Number(config.syncListenPort);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) return 'invalidPort';
+    }
+    return null;
+  }
+
+  function pickAppearance(config) {
+    return normalizeAppearanceConfig(config);
+  }
+
+  function pickSync(config) {
+    return normalizeSyncPreferences(config);
+  }
+
+  const api = {
+    SYNC_DEFAULT_PORT,
+    SYNC_DEFAULT_URL,
+    SYNC_ROLES,
+    APPEARANCE_KEYS,
+    DEFAULT_APPEARANCE,
+    DEFAULT_SYNC,
+    DEFAULT_CONFIG,
+    normalizeAppearanceConfig,
+    normalizeSyncUrl,
+    normalizeSyncPort,
+    syncUrlForPort,
+    normalizeSyncPreferences,
+    normalizeConfig,
+    validateSyncSettings,
+    pickAppearance,
+    pickSync,
+  };
+
+  root.__SIYUAN_ASCII_SHARKS_SETTINGS__ = api;
+  if (typeof module === 'object' && module.exports) module.exports = api;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+
+/*
+ * Local-only shared-ocean protocol, compatible with DSH ASCII Sharks,
+ * Antigravity's theme daemon, and the original SiYuan bridge client.
+ * This module has no top-level Node imports so browser builds can parse it.
+ */
+(function (root) {
+  const SYNC_DEFAULT_PORT = 47621;
+  const SYNC_DEFAULT_URL = 'http://127.0.0.1:47621/sync';
+  const SYNC_SERVER_ID = 'dsh-ascii-shark-ocean';
+  const SYNC_PROTOCOL_VERSION = 1;
+  const SYNC_HEALTH_PATH = '/sync/health';
+  const SYNC_CLIENT_TTL_MS = 10000;
+  const SYNC_EPOCH_STALE_MS = 15000;
+  const SYNC_MAX_CLIENTS = 8;
+  const SYNC_MAX_DIMENSION_PX = 12000;
+  const SYNC_MAX_COORDINATE_PX = 1000000;
+  const SYNC_MAX_BODY_BYTES = 4096;
+  const SYNC_PATH = '/sync';
+  const LOOPBACK_HOST = '127.0.0.1';
+
+  class SyncProtocolError extends Error {
+    constructor(message, status = 400) {
+      super(message);
+      this.name = 'SyncProtocolError';
+      this.status = status;
+    }
+  }
+
+  function integerInRange(value, fallback, min, max, name) {
+    if (value === undefined) return fallback;
+    if (!Number.isFinite(value)) throw new SyncProtocolError(`${name} must be a finite number`);
+    const number = Math.round(value);
+    if (number < min || number > max) throw new SyncProtocolError(`${name} is outside ${min}..${max}`);
+    return number;
+  }
+
+  class SyncCoordinator {
+    constructor({ now = () => Date.now(), seed } = {}) {
+      this.now = now;
+      this.clients = new Map();
+      this.lastStitchSig = '';
+      const started = now();
+      const initialSeed = seed ?? (((started ^ 0x5f3759df) >>> 0) || 1337);
+      this.world = {
+        seed: initialSeed,
+        epoch: started,
+        originX: 0,
+        originY: 0,
+        worldWidth: 1920,
+        worldHeight: 1080,
+      };
+    }
+
+    get clientCount() {
+      return this.clients.size;
+    }
+
+    prune(now = this.now()) {
+      let removed = false;
+      for (const [id, client] of this.clients) {
+        if (now - client.lastSeen > SYNC_CLIENT_TTL_MS) {
+          this.clients.delete(id);
+          removed = true;
+        }
+      }
+      return removed;
+    }
+
+    register(payload, now = this.now()) {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new SyncProtocolError('request body must be an object');
+      }
+      if (typeof payload.id !== 'string') throw new SyncProtocolError('id is required');
+      const id = payload.id.trim();
+      if (!id) throw new SyncProtocolError('id is required');
+      if (id.length > 128) throw new SyncProtocolError('id is too long');
+
+      this.prune(now);
+      const previous = this.clients.get(id);
+      if (!previous && this.clients.size >= SYNC_MAX_CLIENTS) {
+        throw new SyncProtocolError('too many sync clients', 429);
+      }
+
+      const client = {
+        id,
+        appName: String(payload.appName ?? 'plugin').slice(0, 32),
+        sx: integerInRange(payload.sx ?? 0, 0, -SYNC_MAX_COORDINATE_PX, SYNC_MAX_COORDINATE_PX, 'sx'),
+        sy: integerInRange(payload.sy ?? 0, 0, -SYNC_MAX_COORDINATE_PX, SYNC_MAX_COORDINATE_PX, 'sy'),
+        iw: integerInRange(payload.iw ?? 1280, 1280, 101, SYNC_MAX_DIMENSION_PX, 'iw'),
+        ih: integerInRange(payload.ih ?? 800, 800, 101, SYNC_MAX_DIMENSION_PX, 'ih'),
+        lastSeen: now,
+        lastSync: previous?.lastSync ?? null,
+        appliedStitchSig: previous?.appliedStitchSig ?? '',
+      };
+      this.clients.set(id, client);
+      this.recompute(now, false);
+      const latest = this.clients.get(id);
+      return {
+        ...(latest?.lastSync ?? this.world),
+        server: SYNC_SERVER_ID,
+        protocol: SYNC_PROTOCOL_VERSION,
+        clients: this.clients.size,
+      };
+    }
+
+    remove(id, now = this.now()) {
+      const removed = typeof id === 'string' && this.clients.delete(id);
+      if (removed) this.recompute(now, false);
+      return { ok: true, removed };
+    }
+
+    recompute(now = this.now(), forceResetEpoch = false) {
+      this.prune(now);
+      const entries = [...this.clients.values()];
+      if (entries.length === 0) return;
+
+      entries.sort((a, b) => a.sx - b.sx || a.id.localeCompare(b.id));
+      let cursorX = 0;
+      const worldHeight = Math.max(600, ...entries.map(entry => entry.ih));
+      const plan = entries.map(entry => {
+        const fixedViewX = cursorX;
+        const fixedViewY = Math.max(0, Math.round((worldHeight - entry.ih) / 2));
+        cursorX += entry.iw;
+        return { entry, fixedViewX, fixedViewY };
+      });
+      const worldWidth = Math.max(800, cursorX);
+      const stitchSig = `${worldWidth}x${worldHeight}|`
+        + plan.map(item => `${item.entry.id}@${item.fixedViewX},${item.fixedViewY}`).join(';');
+      const anyUnsynced = plan.some(item => item.entry.appliedStitchSig !== stitchSig);
+      if (stitchSig === this.lastStitchSig && !anyUnsynced && !forceResetEpoch) return;
+      this.lastStitchSig = stitchSig;
+
+      const epochStale = now - this.world.epoch > SYNC_EPOCH_STALE_MS;
+      const shouldResetEpoch = forceResetEpoch
+        || (anyUnsynced && epochStale)
+        || this.world.worldWidth !== worldWidth
+        || this.world.worldHeight !== worldHeight;
+      if (shouldResetEpoch) {
+        this.world = {
+          seed: this.world.seed,
+          epoch: now,
+          originX: 0,
+          originY: 0,
+          worldWidth,
+          worldHeight,
+        };
+      }
+
+      for (const { entry, fixedViewX, fixedViewY } of plan) {
+        entry.lastSync = {
+          ...this.world,
+          fixedViewX,
+          fixedViewY,
+          stitchSig,
+        };
+        entry.appliedStitchSig = stitchSig;
+      }
+    }
+  }
+
+  function corsHeaders() {
+    return {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    };
+  }
+
+  function sendJson(res, status, value) {
+    const body = JSON.stringify(value);
+    res.writeHead(status, {
+      ...corsHeaders(),
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store',
+    });
+    res.end(body);
+  }
+
+  function readJson(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      let tooLarge = false;
+      req.on('data', chunk => {
+        if (tooLarge) return;
+        size += chunk.length;
+        if (size > SYNC_MAX_BODY_BYTES) {
+          tooLarge = true;
+          chunks.length = 0;
+        } else {
+          chunks.push(chunk);
+        }
+      });
+      req.on('end', () => {
+        if (tooLarge) {
+          reject(new SyncProtocolError('request body is too large', 413));
+          return;
+        }
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+        } catch (_) {
+          reject(new SyncProtocolError('invalid JSON'));
+        }
+      });
+      req.on('error', reject);
+    });
+  }
+
+  async function handleRequest(req, res, coordinator, server) {
+    const url = new URL(req.url || '/', `http://${LOOPBACK_HOST}`);
+    if (url.pathname !== SYNC_PATH && url.pathname !== SYNC_HEALTH_PATH) {
+      sendJson(res, 404, { error: 'not found' });
+      return;
+    }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, corsHeaders());
+      res.end();
+      return;
+    }
+    if (url.pathname === SYNC_HEALTH_PATH) {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { error: 'method not allowed' });
+        return;
+      }
+      coordinator.prune();
+      sendJson(res, 200, {
+        ok: true,
+        server: SYNC_SERVER_ID,
+        protocol: SYNC_PROTOCOL_VERSION,
+        port: server.address()?.port ?? null,
+        clients: coordinator.clientCount,
+      });
+      return;
+    }
+    if (req.method === 'POST') {
+      try {
+        const payload = await readJson(req);
+        const sync = coordinator.register(payload);
+        sendJson(res, 200, sync);
+      } catch (error) {
+        if (error instanceof SyncProtocolError) sendJson(res, error.status, { error: error.message });
+        else throw error;
+      }
+      return;
+    }
+    if (req.method === 'DELETE') {
+      sendJson(res, 200, coordinator.remove(url.searchParams.get('id')));
+      return;
+    }
+    sendJson(res, 405, { error: 'method not allowed' });
+  }
+
+  function createSyncHttpServer({ http, coordinator = new SyncCoordinator() } = {}) {
+    if (!http || typeof http.createServer !== 'function') throw new Error('Node http module is required');
+    const server = http.createServer((req, res) => {
+      handleRequest(req, res, coordinator, server).catch(() => {
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal sync error' });
+        else res.destroy();
+      });
+    });
+    server.requestTimeout = 5000;
+    server.headersTimeout = 5000;
+    return server;
+  }
+
+  async function startSyncHttpServer({ http, port = SYNC_DEFAULT_PORT, host = LOOPBACK_HOST, coordinator = new SyncCoordinator() } = {}) {
+    if (host !== LOOPBACK_HOST) throw new Error('the local sync service must bind 127.0.0.1');
+    const server = createSyncHttpServer({ http, coordinator });
+    await new Promise((resolve, reject) => {
+      const onError = error => {
+        server.off('listening', onListening);
+        reject(error);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, host);
+    });
+    const address = server.address();
+    return {
+      server,
+      port: address.port,
+      host,
+      coordinator,
+      async close() {
+        await new Promise(resolve => {
+          if (!server.listening) {
+            resolve();
+            return;
+          }
+          server.close(() => resolve());
+          server.closeAllConnections?.();
+        });
+      },
+    };
+  }
+
+  const api = {
+    SYNC_DEFAULT_PORT,
+    SYNC_DEFAULT_URL,
+    SYNC_SERVER_ID,
+    SYNC_PROTOCOL_VERSION,
+    SYNC_HEALTH_PATH,
+    SYNC_CLIENT_TTL_MS,
+    SYNC_MAX_CLIENTS,
+    SYNC_MAX_DIMENSION_PX,
+    SYNC_MAX_COORDINATE_PX,
+    SYNC_MAX_BODY_BYTES,
+    SyncProtocolError,
+    SyncCoordinator,
+    createSyncHttpServer,
+    startSyncHttpServer,
+  };
+  root.__SIYUAN_ASCII_SHARKS_PROTOCOL__ = api;
+  if (typeof module === 'object' && module.exports) module.exports = api;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+
+/*
+ * Per-window synchronization controller. It consumes only accepted sync
+ * preferences, owns the optional loopback service, and reports real state.
+ */
+(function (root) {
+  const core = root.__SIYUAN_ASCII_SHARKS_SETTINGS__ || (typeof require === 'function' ? require('./settings-core.js') : null);
+  const protocol = root.__SIYUAN_ASCII_SHARKS_PROTOCOL__ || (typeof require === 'function' ? require('./sync-protocol.js') : null);
+  const {
+    SYNC_DEFAULT_URL,
+    SYNC_ROLES,
+    syncUrlForPort,
+    normalizeSyncPreferences,
+  } = core;
+  const {
+    SYNC_SERVER_ID,
+    SYNC_PROTOCOL_VERSION,
+    startSyncHttpServer,
+  } = protocol;
+
+  const SYNC_INTERVAL_MS = 2000;
+  const SYNC_TIMEOUT_MS = 1500;
+  const SYNC_BACKOFF_MAX_MS = 30000;
+  const SYNC_MAX_WORLD_PX = 100000;
+  const SYNC_MAX_ORIGIN_PX = 1000000;
+
+  function detectHttp() {
+    try {
+      if (typeof require === 'function') {
+        try { return require('node:http'); } catch (_) { return require('http'); }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function noop() {}
+
+  function bounded(value, fallback, min, max) {
+    return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+  }
+
+  class SyncSession {
+    constructor(owner, config, token) {
+      this.owner = owner;
+      this.config = config;
+      this.token = token;
+      this.clientId = 'siyuan:' + Math.random().toString(36).slice(2, 10);
+      this.stopped = false;
+      this.busy = false;
+      this.timer = 0;
+      this.controller = null;
+      this.serverHandle = null;
+      this.delayMs = owner.intervalMs;
+      this.failures = 0;
+      this.everConnected = false;
+      this.lastStitchSig = '';
+      this.forceResync = false;
+      this.onVisibility = () => {
+        if (!this.stopped && !this.isHidden() && !this.busy) this.schedule(0);
+      };
+    }
+
+    get deps() { return this.owner.deps; }
+
+    get role() { return this.config.syncRole; }
+
+    isHidden() {
+      const doc = this.deps.getDocument?.();
+      return Boolean(doc && doc.hidden);
+    }
+
+    start() {
+      const doc = this.deps.getDocument?.();
+      try { doc?.addEventListener('visibilitychange', this.onVisibility); } catch (_) {}
+      this.schedule(0);
+      return Promise.resolve();
+    }
+
+    schedule(delay) {
+      if (this.stopped) return;
+      if (this.timer) this.deps.clearTimeout(this.timer);
+      this.timer = this.deps.setTimeout(() => {
+        this.timer = 0;
+        this.tick().catch(() => {});
+      }, delay);
+    }
+
+    forceNextSync() {
+      this.forceResync = true;
+      this.lastStitchSig = '';
+    }
+
+    async tick() {
+      if (this.stopped || this.busy) return;
+      if (this.isHidden()) {
+        this.schedule(this.owner.intervalMs);
+        return;
+      }
+      this.busy = true;
+      let received = false;
+      let failureReason = 'unavailable';
+      try {
+        if (this.role === 'server') {
+          if (!this.serverHandle) {
+            const acquired = await this.acquireServer(this.config.syncListenPort);
+            if (!acquired) {
+              failureReason = this.acquireFailureReason;
+              return;
+            }
+            if (this.stopped) return;
+          }
+          const result = await this.requestSync(this.ownUrl(), true);
+          if (this.stopped) return;
+          if (result.ok) {
+            received = true;
+            this.onConnected(result.sync);
+          } else {
+            failureReason = result.reason;
+          }
+          return;
+        }
+
+        if (this.role === 'auto' && !this.serverHandle) {
+          const probe = await this.requestSync(this.owner.defaultUrl, false);
+          if (this.stopped) return;
+          if (probe.ok) {
+            received = true;
+            this.onConnected(probe.sync);
+            return;
+          }
+          const acquired = await this.acquireServer(this.owner.defaultPort);
+          if (this.stopped) return;
+          if (!acquired) {
+            failureReason = this.acquireFailureReason;
+            return;
+          }
+          const own = await this.requestSync(this.ownUrl(), true);
+          if (this.stopped) return;
+          if (own.ok) {
+            received = true;
+            this.onConnected(own.sync);
+          } else {
+            failureReason = own.reason;
+          }
+          return;
+        }
+
+        const url = this.serverHandle ? this.ownUrl() : this.config.syncUrl;
+        const result = await this.requestSync(url, Boolean(this.serverHandle));
+        if (this.stopped) return;
+        if (result.ok) {
+          received = true;
+          this.onConnected(result.sync);
+        } else {
+          failureReason = result.reason;
+        }
+      } catch (_) {
+        failureReason = 'generic';
+      } finally {
+        this.busy = false;
+        if (!this.stopped) {
+          if (received) {
+            this.failures = 0;
+            this.delayMs = this.owner.intervalMs;
+            this.schedule(this.owner.intervalMs);
+          } else {
+            this.failures += 1;
+            if (this.everConnected || this.failures >= 2 || failureReason === 'port-conflict' || failureReason === 'unsupported') {
+              this.owner.setState({ state: 'disconnected', reason: failureReason, count: null });
+            }
+            this.delayMs = Math.min(this.owner.maxBackoffMs, Math.max(this.owner.intervalMs, this.delayMs * 2));
+            this.schedule(this.delayMs);
+          }
+        }
+      }
+    }
+
+    ownUrl() {
+      return syncUrlForPort(this.serverHandle ? this.serverHandle.port : this.config.syncListenPort);
+    }
+
+    async acquireServer(port) {
+      if (!this.owner.http) {
+        this.acquireFailureReason = 'unsupported';
+        return false;
+      }
+      try {
+        const handle = await startSyncHttpServer({ http: this.owner.http, port });
+        if (this.stopped) {
+          await handle.close().catch(noop);
+          return false;
+        }
+        this.serverHandle = handle;
+        this.acquireFailureReason = null;
+        return true;
+      } catch (error) {
+        this.acquireFailureReason = error && error.code === 'EADDRINUSE' ? 'port-conflict' : 'unavailable';
+        return false;
+      }
+    }
+
+    async requestSync(url, requireOwnServer) {
+      const fetchImpl = this.deps.fetchImpl;
+      if (typeof fetchImpl !== 'function') return { ok: false, reason: 'unsupported' };
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      this.controller = controller;
+      const abortTimer = this.deps.setTimeout(() => controller?.abort(), this.owner.timeoutMs);
+      let received = false;
+      try {
+        const res = await fetchImpl(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller ? controller.signal : undefined,
+          body: JSON.stringify({
+            id: this.clientId,
+            appName: 'siyuan',
+            sx: typeof window !== 'undefined' && typeof window.screenX === 'number' ? window.screenX : 0,
+            sy: typeof window !== 'undefined' && typeof window.screenY === 'number' ? window.screenY : 0,
+            iw: typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1280,
+            ih: typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 800,
+          }),
+        });
+        if (!res.ok) {
+          return { ok: false, reason: res.status === 404 || res.status === 405 ? 'unavailable' : 'generic' };
+        }
+        const sync = await res.json();
+        if (!sync || !Number.isFinite(sync.seed) || !Number.isFinite(sync.epoch)) {
+          return { ok: false, reason: 'generic' };
+        }
+        if (requireOwnServer && sync.server !== SYNC_SERVER_ID) {
+          return { ok: false, reason: 'port-conflict' };
+        }
+        if (sync.protocol !== undefined && sync.protocol !== SYNC_PROTOCOL_VERSION) {
+          return { ok: false, reason: 'generic' };
+        }
+        received = true;
+        return { ok: true, sync };
+      } catch (_) {
+        return { ok: false, reason: 'unavailable' };
+      } finally {
+        this.deps.clearTimeout(abortTimer);
+        if (this.controller === controller) this.controller = null;
+        if (!received && this.stopped) return { ok: false, reason: 'unavailable' };
+      }
+    }
+
+    onConnected(sync) {
+      if (this.stopped) return;
+      this.everConnected = true;
+      this.owner.setState({
+        state: 'connected',
+        reason: null,
+        count: Number.isInteger(sync.clients) ? sync.clients : null,
+      });
+      const sig = `${sync.stitchSig || ''}|${sync.epoch}`;
+      if (!this.forceResync && sig === this.lastStitchSig) return;
+      this.forceResync = false;
+      this.lastStitchSig = sig;
+      const engine = this.deps.getEngine?.();
+      if (engine && typeof engine.resync === 'function') {
+        engine.resync(
+          sync.seed,
+          sync.epoch,
+          bounded(sync.worldWidth, 0, 0, SYNC_MAX_WORLD_PX),
+          bounded(sync.worldHeight, 0, 0, SYNC_MAX_WORLD_PX),
+          bounded(sync.originX, 0, -SYNC_MAX_ORIGIN_PX, SYNC_MAX_ORIGIN_PX),
+          bounded(sync.originY, 0, -SYNC_MAX_ORIGIN_PX, SYNC_MAX_ORIGIN_PX),
+          Number.isFinite(sync.fixedViewX) ? bounded(sync.fixedViewX, 0, 0, SYNC_MAX_WORLD_PX) : null,
+          Number.isFinite(sync.fixedViewY) ? bounded(sync.fixedViewY, 0, 0, SYNC_MAX_WORLD_PX) : null,
+        );
+      }
+    }
+
+    async stop() {
+      if (this.stopped) return;
+      this.stopped = true;
+      if (this.timer) this.deps.clearTimeout(this.timer);
+      this.timer = 0;
+      try { this.deps.getDocument?.()?.removeEventListener('visibilitychange', this.onVisibility); } catch (_) {}
+      try { this.controller?.abort(); } catch (_) {}
+      this.controller = null;
+      const fetchImpl = this.deps.fetchImpl;
+      const target = this.serverHandle ? this.ownUrl() : this.config.syncUrl;
+      if (this.everConnected && typeof fetchImpl === 'function') {
+        try {
+          const cleanup = fetchImpl(`${target}?id=${encodeURIComponent(this.clientId)}`, { method: 'DELETE', keepalive: true });
+          cleanup?.catch?.(noop);
+        } catch (_) {}
+      }
+      const handle = this.serverHandle;
+      this.serverHandle = null;
+      if (handle) {
+        try { await handle.close(); } catch (_) {}
+      }
+    }
+  }
+
+  class SyncRuntime {
+    constructor(options = {}) {
+      this.deps = {
+        fetchImpl: options.fetchImpl || (typeof fetch === 'function' ? fetch.bind(globalThis) : null),
+        getEngine: options.getEngine || (() => null),
+        getDocument: options.getDocument || (() => (typeof document !== 'undefined' ? document : null)),
+        setTimeout: options.setTimeout || ((callback, delay) => globalThis.setTimeout(callback, delay)),
+        clearTimeout: options.clearTimeout || (handle => globalThis.clearTimeout(handle)),
+      };
+      this.http = Object.prototype.hasOwnProperty.call(options, 'http') ? options.http : detectHttp();
+      this.intervalMs = options.intervalMs || SYNC_INTERVAL_MS;
+      this.defaultPort = options.defaultPort || 47621;
+      this.defaultUrl = options.defaultUrl || syncUrlForPort(this.defaultPort);
+      this.timeoutMs = options.timeoutMs || SYNC_TIMEOUT_MS;
+      this.maxBackoffMs = options.maxBackoffMs || SYNC_BACKOFF_MAX_MS;
+      this.listeners = new Set();
+      this.session = null;
+      this.generation = 0;
+      this.configKey = '';
+      this.state = { state: 'disabled', reason: null, count: null };
+    }
+
+    get supportsServer() { return Boolean(this.http); }
+
+    subscribe(listener) {
+      this.listeners.add(listener);
+      return () => this.listeners.delete(listener);
+    }
+
+    setState(next) {
+      if (this.state.state === next.state && this.state.reason === next.reason && this.state.count === next.count) return;
+      this.state = next;
+      for (const listener of [...this.listeners]) {
+        try { listener(this.state); } catch (_) {}
+      }
+    }
+
+    getState() { return this.state; }
+
+    setConfig(raw) {
+      const config = normalizeSyncPreferences(raw);
+      const key = JSON.stringify(config);
+      if (key === this.configKey) return Promise.resolve();
+      this.configKey = key;
+      const token = ++this.generation;
+      const previous = this.session;
+      if (previous) this.session = null;
+      if (!config.syncEnabled) {
+        this.setState({ state: 'disabled', reason: null, count: null });
+        return previous ? previous.stop() : Promise.resolve();
+      }
+      this.setState({ state: 'starting', reason: null, count: null });
+      const next = new SyncSession(this, config, token);
+      const start = () => {
+        if (this.generation !== token) return Promise.resolve();
+        this.session = next;
+        return next.start();
+      };
+      return (previous ? previous.stop() : Promise.resolve()).then(start, start);
+    }
+
+    forceResync() {
+      this.session?.forceNextSync();
+    }
+
+    stop() {
+      ++this.generation;
+      const previous = this.session;
+      this.session = null;
+      this.configKey = '';
+      this.setState({ state: 'disabled', reason: null, count: null });
+      return previous ? previous.stop() : Promise.resolve();
+    }
+  }
+
+  const api = { SyncRuntime, SyncSession, SYNC_INTERVAL_MS, SYNC_TIMEOUT_MS, SYNC_BACKOFF_MAX_MS };
+  root.__SIYUAN_ASCII_SHARKS_RUNTIME__ = api;
+  if (typeof module === 'object' && module.exports) module.exports = api;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+
+/*
+ * Settings dialog UI. Scene values are a draft until Save; sync controls use
+ * their own immediate save path and subscribe to the real runtime state.
+ */
+(function (root) {
+  const core = root.__SIYUAN_ASCII_SHARKS_SETTINGS__ || (typeof require === 'function' ? require('./settings-core.js') : null);
+  const {
+    DEFAULT_APPEARANCE,
+    normalizeAppearanceConfig,
+    normalizeSyncPreferences,
+    normalizeSyncUrl,
+    validateSyncSettings,
+    pickSync,
+  } = core;
+
+  const PREFIX = 'siyuan-ascii-sharks-';
+  const RANGE_FIELDS = [
+    { key: 'sharkCount', label: '鲨鱼数量', min: 1, max: 8, step: 1, unit: ' 条', hint: '同时游动的鲨鱼条数。' },
+    { key: 'fishCount', label: '小鱼数量', min: 0, max: 200, step: 5, unit: ' 条', hint: '设置为 0 只保留鲨鱼。' },
+    { key: 'cellWidth', label: '像素块密度', min: 6, max: 14, step: 1, unit: ' px', hint: '数值越小字符越细密。' },
+    { key: 'opacity', label: '鲨鱼背景不透明度', min: 30, max: 100, step: 2, unit: '%', hint: 'Canvas 透明度。' },
+    { key: 'paperOpacity', label: '正文阅读区遮罩不透明度', min: 40, max: 98, step: 2, unit: '%', hint: '越高越便于阅读，越低越能看见背景。' },
+  ];
+
+  const STYLE = `
+    .siyuan-ascii-sharks-settings { width: 100%; max-width: 760px; margin: 8px 0; display: flex; flex-direction: column; gap: 12px; color: var(--b3-theme-on-background); }
+    .siyuan-ascii-sharks-settings * { box-sizing: border-box; }
+    .siyuan-ascii-sharks-settings [hidden] { display: none !important; }
+    .siyuan-ascii-sharks-card { border: 1px solid var(--b3-border-color); border-radius: 10px; background: var(--b3-theme-surface); overflow: hidden; }
+    .siyuan-ascii-sharks-sync-head { padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .siyuan-ascii-sharks-sync-copy { min-width: 0; }
+    .siyuan-ascii-sharks-sync-title { font-weight: 600; font-size: 14px; }
+    .siyuan-ascii-sharks-sync-desc { margin-top: 4px; color: var(--b3-theme-on-surface-light); font-size: 12px; line-height: 18px; }
+    .siyuan-ascii-sharks-switch { position: relative; flex: 0 0 auto; width: 40px; height: 24px; border-radius: 12px; border: 0; padding: 0; cursor: pointer; background: var(--b3-border-color); }
+    .siyuan-ascii-sharks-switch[aria-checked="true"] { background: var(--b3-theme-primary); }
+    .siyuan-ascii-sharks-switch:disabled { opacity: .55; cursor: default; }
+    .siyuan-ascii-sharks-switch-thumb { position: absolute; width: 18px; height: 18px; top: 3px; left: 3px; border-radius: 50%; background: var(--b3-theme-background); transition: transform .15s ease; }
+    .siyuan-ascii-sharks-switch[aria-checked="true"] .siyuan-ascii-sharks-switch-thumb { transform: translateX(16px); }
+    .siyuan-ascii-sharks-sync-meta { padding: 0 16px 14px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+    .siyuan-ascii-sharks-sync-status { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--b3-theme-on-surface-light); }
+    .siyuan-ascii-sharks-sync-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--b3-theme-on-surface-light); }
+    .siyuan-ascii-sharks-sync-status[data-state="connected"] .siyuan-ascii-sharks-sync-dot { background: var(--b3-theme-primary); }
+    .siyuan-ascii-sharks-sync-status[data-state="error"] .siyuan-ascii-sharks-sync-dot { background: var(--b3-theme-error); }
+    .siyuan-ascii-sharks-link { border: 0; padding: 0; background: transparent; color: var(--b3-theme-primary); cursor: pointer; font-size: 12px; }
+    .siyuan-ascii-sharks-link:disabled { cursor: default; opacity: .55; }
+    .siyuan-ascii-sharks-error { margin: 0 16px 12px; padding: 8px 10px; border-radius: 6px; color: var(--b3-theme-error); background: color-mix(in srgb, var(--b3-theme-error) 10%, transparent); font-size: 12px; }
+    .siyuan-ascii-sharks-advanced { border-top: 1px solid var(--b3-border-color); padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+    .siyuan-ascii-sharks-field { display: flex; flex-direction: column; gap: 5px; }
+    .siyuan-ascii-sharks-field-label { font-size: 13px; font-weight: 600; }
+    .siyuan-ascii-sharks-select, .siyuan-ascii-sharks-input { width: 100%; min-height: 32px; padding: 5px 8px; border: 1px solid var(--b3-border-color); border-radius: 6px; background: var(--b3-theme-background); color: var(--b3-theme-on-background); }
+    .siyuan-ascii-sharks-input { min-width: 0; }
+    .siyuan-ascii-sharks-input-port { width: 110px; }
+    .siyuan-ascii-sharks-inline { display: flex; align-items: center; gap: 8px; }
+    .siyuan-ascii-sharks-hint, .siyuan-ascii-sharks-privacy, .siyuan-ascii-sharks-address { margin: 0; font-size: 12px; line-height: 18px; color: var(--b3-theme-on-surface-light); }
+    .siyuan-ascii-sharks-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .siyuan-ascii-sharks-button { min-height: 30px; padding: 4px 12px; border: 1px solid var(--b3-border-color); border-radius: 6px; background: transparent; color: var(--b3-theme-on-background); cursor: pointer; }
+    .siyuan-ascii-sharks-button[data-primary] { border-color: var(--b3-theme-primary); background: var(--b3-theme-primary); color: var(--b3-theme-on-primary); }
+    .siyuan-ascii-sharks-button:disabled { opacity: .5; cursor: default; }
+    .siyuan-ascii-sharks-button-compact { flex: 0 0 auto; min-height: 32px; }
+    .siyuan-ascii-sharks-rows { display: flex; flex-direction: column; }
+    .siyuan-ascii-sharks-row { padding: 12px 16px; border-top: 1px solid var(--b3-border-color); display: flex; flex-direction: column; gap: 6px; }
+    .siyuan-ascii-sharks-row:first-child { border-top: 0; }
+    .siyuan-ascii-sharks-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .siyuan-ascii-sharks-row-label { font-size: 13px; font-weight: 600; }
+    .siyuan-ascii-sharks-row-value { font-size: 12px; color: var(--b3-theme-on-surface-light); font-variant-numeric: tabular-nums; }
+    .siyuan-ascii-sharks-range { width: 100%; }
+    .siyuan-ascii-sharks-scene-footer { padding: 12px 16px; border-top: 1px solid var(--b3-border-color); display: flex; flex-direction: column; gap: 8px; }
+    .siyuan-ascii-sharks-message { margin: 0; min-height: 18px; font-size: 12px; color: var(--b3-theme-on-surface-light); }
+    .siyuan-ascii-sharks-message[data-kind="error"] { color: var(--b3-theme-error); }
+  `;
+
+  function h(doc, tag, attrs, ...children) {
+    const el = doc.createElement(tag);
+    if (attrs) {
+      for (const [key, value] of Object.entries(attrs)) {
+        if (value === undefined || value === null || value === false) continue;
+        if (key === 'className') el.className = value;
+        else if (key === 'text') el.textContent = value;
+        else if (key === 'dataset') Object.assign(el.dataset, value);
+        else if (key.startsWith('on') && typeof value === 'function') el.addEventListener(key.slice(2).toLowerCase(), value);
+        else if (value === true) el.setAttribute(key, '');
+        else el.setAttribute(key, String(value));
+      }
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined || child === false) continue;
+      el.append(child);
+    }
+    return el;
+  }
+
+  function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+
+  function createSettingsView(adapter, doc = document) {
+    const accepted = normalizeAppearanceConfig(adapter.getAppearance());
+    let savedScene = accepted;
+    let draft = { ...savedScene };
+    let savedSync = normalizeSyncPreferences(adapter.getSync());
+    let urlDraft = savedSync.syncUrl;
+    let portDraft = String(savedSync.syncListenPort);
+    let advanced = savedSync.syncEnabled && savedSync.syncRole !== 'auto';
+    let sceneSaving = false;
+    let sceneMessage = null;
+    let syncPending = false;
+    let syncError = null;
+    let runtimeState = adapter.getSyncStatus ? adapter.getSyncStatus() : { state: 'disabled', reason: null, count: null };
+
+    const style = h(doc, 'style', { text: STYLE });
+
+    const nameEl = h(doc, 'span', { className: 'siyuan-ascii-sharks-sync-title', text: '共享这片海' });
+    const switchBtn = h(doc, 'button', {
+      type: 'button', role: 'switch', className: 'siyuan-ascii-sharks-switch',
+      'aria-label': '共享这片海', 'aria-describedby': PREFIX + 'sync-description',
+      onClick: toggleSync,
+    }, h(doc, 'span', { className: 'siyuan-ascii-sharks-switch-thumb', 'aria-hidden': 'true' }));
+    const statusEl = h(doc, 'div', { className: 'siyuan-ascii-sharks-sync-status', role: 'status' });
+    const statusDot = h(doc, 'span', { className: 'siyuan-ascii-sharks-sync-dot', 'aria-hidden': 'true' });
+    const statusText = h(doc, 'span');
+    const statusCount = h(doc, 'span');
+    const statusDetail = h(doc, 'span');
+    statusEl.append(statusDot, statusText, statusCount, statusDetail);
+    const advancedBtn = h(doc, 'button', {
+      type: 'button', className: 'siyuan-ascii-sharks-link', 'aria-expanded': 'false',
+      'aria-controls': PREFIX + 'sync-advanced', onClick: () => { advanced = !advanced; renderSync(); },
+    });
+    const errorEl = h(doc, 'p', { className: 'siyuan-ascii-sharks-error', role: 'alert', hidden: true });
+
+    const syncRoot = h(doc, 'div', { className: 'siyuan-ascii-sharks-settings siyuan-ascii-sharks-sync-card' },
+      style,
+      h(doc, 'div', { className: 'siyuan-ascii-sharks-sync-head' },
+        h(doc, 'div', { className: 'siyuan-ascii-sharks-sync-copy' },
+          nameEl,
+          h(doc, 'div', { id: PREFIX + 'sync-description', className: 'siyuan-ascii-sharks-sync-desc', text: '让同一台电脑上的思源窗口，以及接入同一服务的 DSH 窗口，拼成一片连续的海。' }),
+        ), switchBtn),
+      h(doc, 'div', { className: 'siyuan-ascii-sharks-sync-meta' }, statusEl, advancedBtn),
+      errorEl,
+    );
+
+    const syncRole = h(doc, 'select', { id: PREFIX + 'sync-role', className: 'siyuan-ascii-sharks-select' });
+    for (const [value, label] of [['auto', '自动（推荐）'], ['client', '连接已有服务'], ['server', '由本机提供']]) {
+      syncRole.append(h(doc, 'option', { value, text: label }));
+    }
+    syncRole.addEventListener('change', () => applySync({ syncRole: syncRole.value }));
+    const roleHint = h(doc, 'p', { className: 'siyuan-ascii-sharks-hint' });
+    const roleField = h(doc, 'div', { className: 'siyuan-ascii-sharks-field' },
+      h(doc, 'label', { className: 'siyuan-ascii-sharks-field-label', htmlFor: PREFIX + 'sync-role', text: '共享方式' }),
+      syncRole, roleHint,
+    );
+
+    const syncUrl = h(doc, 'input', {
+      id: PREFIX + 'sync-url', className: 'siyuan-ascii-sharks-input', type: 'url', inputMode: 'url',
+      spellcheck: 'false', autocomplete: 'off', autocapitalize: 'off',
+    });
+    const urlApply = h(doc, 'button', { type: 'button', className: 'siyuan-ascii-sharks-button siyuan-ascii-sharks-button-compact', onClick: applyUrl });
+    syncUrl.addEventListener('input', () => { urlDraft = syncUrl.value; syncError = null; renderSync(); });
+    syncUrl.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); applyUrl(); } });
+    const urlField = h(doc, 'div', { className: 'siyuan-ascii-sharks-field' },
+      h(doc, 'label', { className: 'siyuan-ascii-sharks-field-label', htmlFor: PREFIX + 'sync-url', text: '同步地址' }),
+      h(doc, 'div', { className: 'siyuan-ascii-sharks-inline' }, syncUrl, urlApply),
+      h(doc, 'p', { className: 'siyuan-ascii-sharks-hint', text: '以 /sync 结尾的回环 http 地址。' }),
+    );
+
+    const syncPort = h(doc, 'input', {
+      id: PREFIX + 'sync-port', className: 'siyuan-ascii-sharks-input siyuan-ascii-sharks-input-port', type: 'number',
+      inputMode: 'numeric', min: '1024', max: '65535', step: '1',
+    });
+    const portApply = h(doc, 'button', { type: 'button', className: 'siyuan-ascii-sharks-button siyuan-ascii-sharks-button-compact', onClick: applyPort });
+    syncPort.addEventListener('input', () => { portDraft = syncPort.value; syncError = null; renderSync(); });
+    syncPort.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); applyPort(); } });
+    const portField = h(doc, 'div', { className: 'siyuan-ascii-sharks-field' },
+      h(doc, 'label', { className: 'siyuan-ascii-sharks-field-label', htmlFor: PREFIX + 'sync-port', text: '本机端口' }),
+      h(doc, 'div', { className: 'siyuan-ascii-sharks-inline' }, syncPort, portApply),
+      h(doc, 'p', { className: 'siyuan-ascii-sharks-hint', text: '回环端口，1024–65535。' }),
+    );
+
+    const joinAddress = h(doc, 'p', { className: 'siyuan-ascii-sharks-address' });
+    const advancedEl = h(doc, 'div', { id: PREFIX + 'sync-advanced', className: 'siyuan-ascii-sharks-advanced' },
+      roleField, urlField, portField, joinAddress,
+      h(doc, 'p', { className: 'siyuan-ascii-sharks-privacy', text: '只在 127.0.0.1 本机回环地址共享，不发送到网络，也不读取笔记、文件或账号信息。' }),
+    );
+    syncRoot.append(advancedEl);
+
+    const rows = h(doc, 'div', { className: 'siyuan-ascii-sharks-rows' });
+    const rangeControls = {};
+    for (const field of RANGE_FIELDS) {
+      const id = PREFIX + field.key;
+      const valueEl = h(doc, 'output', { className: 'siyuan-ascii-sharks-row-value', htmlFor: id });
+      const input = h(doc, 'input', { id, className: 'siyuan-ascii-sharks-range b3-slider', type: 'range', min: field.min, max: field.max, step: field.step });
+      input.addEventListener('input', () => {
+        draft = normalizeAppearanceConfig({ ...draft, [field.key]: Number(input.value) });
+        sceneMessage = null;
+        renderScene();
+      });
+      rangeControls[field.key] = { input, valueEl, unit: field.unit };
+      rows.append(h(doc, 'div', { className: 'siyuan-ascii-sharks-row' },
+        h(doc, 'div', { className: 'siyuan-ascii-sharks-row-head' },
+          h(doc, 'label', { className: 'siyuan-ascii-sharks-row-label', htmlFor: id, text: field.label }),
+          valueEl,
+        ), input,
+        h(doc, 'p', { className: 'siyuan-ascii-sharks-hint', text: field.hint }),
+      ));
+    }
+
+    const fps = h(doc, 'select', { id: PREFIX + 'fps', className: 'siyuan-ascii-sharks-select' });
+    for (const value of [60, 30, 15]) fps.append(h(doc, 'option', { value: String(value), text: `${value} FPS` }));
+    fps.addEventListener('change', () => {
+      draft = normalizeAppearanceConfig({ ...draft, fps: Number(fps.value) });
+      sceneMessage = null;
+      renderScene();
+    });
+    rows.append(h(doc, 'div', { className: 'siyuan-ascii-sharks-row' },
+      h(doc, 'label', { className: 'siyuan-ascii-sharks-row-label', htmlFor: PREFIX + 'fps', text: '刷新帧率' }),
+      fps,
+      h(doc, 'p', { className: 'siyuan-ascii-sharks-hint', text: '仅影响前台活跃窗口的目标帧率。' }),
+    ));
+
+    const saveBtn = h(doc, 'button', { type: 'button', className: 'siyuan-ascii-sharks-button', 'data-primary': '', onClick: saveScene });
+    const discardBtn = h(doc, 'button', { type: 'button', className: 'siyuan-ascii-sharks-button', onClick: () => { draft = { ...savedScene }; sceneMessage = null; renderScene(); } });
+    const resetBtn = h(doc, 'button', { type: 'button', className: 'siyuan-ascii-sharks-button', onClick: () => {
+      draft = normalizeAppearanceConfig(DEFAULT_APPEARANCE);
+      sceneMessage = 'resetStaged';
+      renderScene();
+    } });
+    const sceneMessageEl = h(doc, 'p', { className: 'siyuan-ascii-sharks-message', role: 'status' });
+    const sceneRoot = h(doc, 'div', { className: 'siyuan-ascii-sharks-settings siyuan-ascii-sharks-scene-card' },
+      h(doc, 'div', { className: 'siyuan-ascii-sharks-card' }, rows),
+      h(doc, 'div', { className: 'siyuan-ascii-sharks-scene-footer' },
+        sceneMessageEl,
+        h(doc, 'div', { className: 'siyuan-ascii-sharks-buttons' }, saveBtn, discardBtn, resetBtn),
+      ),
+    );
+
+    function findStatusView() {
+      if (!savedSync.syncEnabled) return null;
+      if (runtimeState.state === 'connected') {
+        return {
+          state: 'connected', label: '已连接',
+          count: Number.isInteger(runtimeState.count) && runtimeState.count > 1 ? ` · ${runtimeState.count} 个窗口` : '',
+          detail: '',
+        };
+      }
+      if (runtimeState.state === 'disconnected') {
+        let detail = '连接没有成功。';
+        if (runtimeState.reason === 'port-conflict') detail = `${savedSync.syncRole === 'server' ? savedSync.syncListenPort : 47621} 端口被占用。`;
+        else if (runtimeState.reason === 'unsupported') detail = '当前思源环境不能由本机提供同步，请选择“连接已有服务”。';
+        else if (runtimeState.reason === 'unavailable') detail = '没有可用的本机同步服务。';
+        return { state: 'error', label: '未连接', count: '', detail };
+      }
+      return { state: 'connecting', label: '正在连接…', count: '', detail: '' };
+    }
+
+    function renderSync() {
+      switchBtn.setAttribute('aria-checked', String(savedSync.syncEnabled));
+      switchBtn.disabled = syncPending;
+      const status = findStatusView();
+      statusEl.hidden = !status;
+      if (status) {
+        statusEl.dataset.state = status.state;
+        statusText.textContent = status.label;
+        statusCount.textContent = status.count;
+        statusDetail.textContent = status.detail;
+      }
+      advancedBtn.textContent = advanced ? '收起高级设置' : '高级设置';
+      advancedBtn.setAttribute('aria-expanded', String(advanced));
+      advancedBtn.disabled = syncPending;
+      advancedEl.hidden = !advanced;
+      syncRole.value = savedSync.syncRole;
+      syncRole.disabled = syncPending || !savedSync.syncEnabled;
+      const supportsServer = !adapter.supportsSyncServer || adapter.supportsSyncServer();
+      const serverOption = syncRole.querySelector('option[value="server"]');
+      if (serverOption) serverOption.disabled = !supportsServer;
+      roleHint.textContent = savedSync.syncRole === 'client'
+        ? '只连接本机已运行的服务，不开放端口。'
+        : savedSync.syncRole === 'server'
+          ? '在本机开放回环端口，当前窗口也一起加入。'
+          : supportsServer ? '有同步服务就加入，没有就由本机提供一个。' : '当前环境只能加入已有服务，不能由本机提供。';
+      urlField.hidden = savedSync.syncRole !== 'client';
+      portField.hidden = savedSync.syncRole !== 'server';
+      syncUrl.value = urlDraft;
+      syncUrl.disabled = syncPending || !savedSync.syncEnabled;
+      syncPort.value = portDraft;
+      syncPort.disabled = syncPending || !savedSync.syncEnabled;
+      urlApply.textContent = syncPending ? '正在应用…' : '应用';
+      portApply.textContent = syncPending ? '正在应用…' : '应用';
+      urlApply.disabled = syncPending || !savedSync.syncEnabled || urlDraft === savedSync.syncUrl;
+      portApply.disabled = syncPending || !savedSync.syncEnabled || Number(portDraft) === savedSync.syncListenPort;
+      const join = savedSync.syncRole === 'server' ? `http://127.0.0.1:${savedSync.syncListenPort}/sync`
+        : savedSync.syncRole === 'auto' ? 'http://127.0.0.1:47621/sync' : null;
+      joinAddress.hidden = !join || !savedSync.syncEnabled;
+      if (join) joinAddress.textContent = `其他窗口可填写 ${join}`;
+      errorEl.hidden = !syncError;
+      if (syncError) errorEl.textContent = syncError;
+    }
+
+    function renderScene() {
+      for (const field of RANGE_FIELDS) {
+        const control = rangeControls[field.key];
+        control.input.value = String(draft[field.key]);
+        control.valueEl.textContent = `${draft[field.key]}${control.unit}`;
+        control.input.disabled = sceneSaving;
+      }
+      fps.value = String(draft.fps);
+      fps.disabled = sceneSaving;
+      const dirty = !same(draft, savedScene);
+      const atDefaults = same(draft, normalizeAppearanceConfig(DEFAULT_APPEARANCE));
+      saveBtn.disabled = sceneSaving || !dirty;
+      saveBtn.textContent = sceneSaving ? '正在保存…' : '保存';
+      discardBtn.disabled = sceneSaving || !dirty;
+      resetBtn.disabled = sceneSaving || atDefaults;
+      discardBtn.textContent = '放弃';
+      resetBtn.textContent = '恢复画面默认值';
+      let message = '';
+      let kind = '';
+      if (sceneMessage === 'saved') message = '已保存。';
+      else if (sceneMessage === 'saveFailed') { message = '保存失败，请检查数值后重试。'; kind = 'error'; }
+      else if (sceneMessage === 'resetStaged') message = '已填入画面默认值，点击「保存」后生效。';
+      else message = dirty ? '有未保存的更改' : '没有未保存的更改';
+      sceneMessageEl.textContent = message;
+      sceneMessageEl.dataset.kind = kind;
+    }
+
+    function renderAll() { renderSync(); renderScene(); }
+
+    async function applySync(changes) {
+      if (syncPending) return false;
+      const candidate = normalizeSyncPreferences({ ...savedSync, ...changes });
+      if (candidate.syncRole === 'server' && adapter.supportsSyncServer && !adapter.supportsSyncServer()) {
+        syncError = '当前思源环境不能由本机提供同步，请选择“连接已有服务”。';
+        renderSync();
+        return false;
+      }
+      const problem = validateSyncSettings(candidate);
+      if (problem === 'invalidUrl') {
+        syncError = '请填写以 /sync 结尾的回环 http 地址。';
+        renderSync();
+        return false;
+      }
+      if (problem === 'invalidPort') {
+        syncError = '请输入 1024 到 65535 的整数端口。';
+        renderSync();
+        return false;
+      }
+      syncPending = true;
+      syncError = null;
+      renderSync();
+      let ok = false;
+      try { ok = Boolean(await adapter.saveSync(pickSync(candidate))); } catch (_) { ok = false; }
+      syncPending = false;
+      if (ok) {
+        savedSync = normalizeSyncPreferences(adapter.getSync());
+        urlDraft = savedSync.syncUrl;
+        portDraft = String(savedSync.syncListenPort);
+        syncError = null;
+      } else {
+        syncError = '保存失败，请重试。';
+      }
+      renderSync();
+      return ok;
+    }
+
+    function toggleSync() { void applySync({ syncEnabled: !savedSync.syncEnabled }); }
+
+    function applyUrl() {
+      if (urlDraft === savedSync.syncUrl) return;
+      const normalized = normalizeSyncUrl(urlDraft);
+      if (!normalized) {
+        syncError = '请填写以 /sync 结尾的回环 http 地址。';
+        renderSync();
+        return;
+      }
+      urlDraft = normalized;
+      void applySync({ syncUrl: normalized });
+    }
+
+    function applyPort() {
+      if (Number(portDraft) === savedSync.syncListenPort && /^\d+$/.test(portDraft)) return;
+      const value = Number(portDraft);
+      if (!/^\d+$/.test(portDraft) || !Number.isInteger(value) || value < 1024 || value > 65535) {
+        syncError = '请输入 1024 到 65535 的整数端口。';
+        renderSync();
+        return;
+      }
+      void applySync({ syncListenPort: value });
+    }
+
+    async function saveScene() {
+      if (sceneSaving || same(draft, savedScene)) return;
+      sceneSaving = true;
+      sceneMessage = null;
+      renderScene();
+      let ok = false;
+      try { ok = Boolean(await adapter.saveAppearance(normalizeAppearanceConfig(draft))); } catch (_) { ok = false; }
+      sceneSaving = false;
+      if (ok) {
+        savedScene = normalizeAppearanceConfig(adapter.getAppearance());
+        draft = { ...savedScene };
+        sceneMessage = 'saved';
+      } else {
+        sceneMessage = 'saveFailed';
+      }
+      renderScene();
+    }
+
+    function onClose() {
+      if (!sceneSaving) {
+        draft = { ...savedScene };
+        sceneMessage = null;
+      }
+      urlDraft = savedSync.syncUrl;
+      portDraft = String(savedSync.syncListenPort);
+      syncError = null;
+      renderAll();
+    }
+
+    const unsubscribe = adapter.subscribeSync ? adapter.subscribeSync(state => {
+      runtimeState = state;
+      renderSync();
+    }) : () => {};
+
+    renderAll();
+    return {
+      syncElement: syncRoot,
+      sceneElement: sceneRoot,
+      onClose,
+      dispose: () => { if (typeof unsubscribe === 'function') unsubscribe(); },
+    };
+  }
+
+  const api = { createSettingsView };
+  root.__SIYUAN_ASCII_SHARKS_SETTINGS_VIEW__ = api;
+  if (typeof module === 'object' && module.exports) module.exports = api;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+
+/*
  * SiYuan Note Plugin: ASCII Sharks Backdrop
- * Uses bundled window.__AGY_ASCII_SHARKS_ENGINE__ and optional localhost sync bridge (127.0.0.1:47621).
+ * Uses window.__AGY_ASCII_SHARKS_ENGINE__ and optional localhost sync bridge (127.0.0.1:47621).
  */
 const { Plugin, Setting } = require('siyuan');
+const {
+  DEFAULT_APPEARANCE,
+  DEFAULT_SYNC,
+  normalizeAppearanceConfig,
+  normalizeSyncPreferences,
+  pickAppearance,
+  pickSync,
+} = globalThis.__SIYUAN_ASCII_SHARKS_SETTINGS__;
+const { SyncRuntime } = globalThis.__SIYUAN_ASCII_SHARKS_RUNTIME__;
+const { createSettingsView } = globalThis.__SIYUAN_ASCII_SHARKS_SETTINGS_VIEW__;
 
 const CANVAS_ID = 'siyuan-ascii-sharks-canvas';
 const STYLE_ID = 'siyuan-ascii-sharks-style';
-const SYNC_URL = 'http://127.0.0.1:47621/sync';
-const CONFIG_FILE = 'config.json';
-
-const DEFAULT_CONFIG = {
-  sharkCount: 5,
-  fishCount: 95,
-  cellWidth: 8,
-  fps: 60,
-  opacity: 94,
-  paperOpacity: 84,
-  syncEnabled: false,
-};
+const APPEARANCE_FILE = 'appearance.json';
+const SYNC_FILE = 'sync.json';
+const LEGACY_FILE = 'config.json';
 
 const SHARK_POOL = [
   { kind: 'whale', size: 1.0 },
@@ -2562,23 +3830,8 @@ function detectLightMode() {
   return true;
 }
 
-function clampNum(v, lo, hi, fallback) {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(lo, Math.min(hi, n));
-}
-
-function normalizeConfig(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  return {
-    sharkCount: Math.round(clampNum(src.sharkCount, 1, 8, DEFAULT_CONFIG.sharkCount)),
-    fishCount: Math.round(clampNum(src.fishCount, 0, 200, DEFAULT_CONFIG.fishCount)),
-    cellWidth: Math.round(clampNum(src.cellWidth, 6, 14, DEFAULT_CONFIG.cellWidth)),
-    fps: [15, 30, 60].includes(Number(src.fps)) ? Number(src.fps) : DEFAULT_CONFIG.fps,
-    opacity: Math.round(clampNum(src.opacity, 30, 100, DEFAULT_CONFIG.opacity)),
-    paperOpacity: Math.round(clampNum(src.paperOpacity, 40, 98, DEFAULT_CONFIG.paperOpacity)),
-    syncEnabled: src.syncEnabled !== false,
-  };
+function isRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 class AsciiSharksPlugin extends Plugin {
@@ -2586,33 +3839,40 @@ class AsciiSharksPlugin extends Plugin {
   canvas = null;
   styleEl = null;
   themeObs = null;
-  syncTimer = 0;
-  clientId = 'siyuan:' + Math.random().toString(36).slice(2, 10);
-  lastStitchSig = '';
   isLight = true;
-  cfg = { ...DEFAULT_CONFIG };
+  cfg = { ...DEFAULT_APPEARANCE, ...DEFAULT_SYNC };
+  acceptedAppearance = { ...DEFAULT_APPEARANCE };
+  acceptedSync = { ...DEFAULT_SYNC };
+  writeQueues = new Map();
 
   async onload() {
-    try {
-      const saved = await this.loadData(CONFIG_FILE);
-      this.cfg = normalizeConfig(saved);
-    } catch (_) {
-      this.cfg = { ...DEFAULT_CONFIG };
-    }
+    const legacy = await this.loadSection(LEGACY_FILE, null);
+    const storedAppearance = await this.loadSection(APPEARANCE_FILE, legacy);
+    const storedSync = await this.loadSection(SYNC_FILE, legacy);
+    this.acceptedAppearance = normalizeAppearanceConfig(storedAppearance);
+    this.acceptedSync = normalizeSyncPreferences(storedSync);
+    this.cfg = { ...this.acceptedAppearance, ...this.acceptedSync };
     this.isLight = detectLightMode();
+
+    this.runtime = new SyncRuntime({
+      getEngine: () => this.engine,
+    });
     this.initSetting();
     this.applyStyle(this.isLight);
     this.mountEngine();
     this.watchThemeMode();
-    this.restartSyncLoop();
+    void this.runtime.setConfig(this.acceptedSync).catch(() => {});
   }
 
-  onunload() {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = 0;
+  async onunload() {
+    if (this.settingsView) {
+      this.settingsView.dispose();
+      this.settingsView = null;
     }
-    this.stopSyncLoop(true);
+    if (this.runtime) {
+      try { void this.runtime.stop(); } catch (_) {}
+      this.runtime = null;
+    }
     if (this.themeObs) {
       try { this.themeObs.disconnect(); } catch (_) {}
       this.themeObs = null;
@@ -2624,6 +3884,54 @@ class AsciiSharksPlugin extends Plugin {
     }
     const staleStyle = document.getElementById(STYLE_ID);
     if (staleStyle) staleStyle.remove();
+  }
+
+  async loadSection(name, fallback) {
+    try {
+      const stored = await this.loadData(name);
+      if (isRecord(stored) && Object.keys(stored).length > 0) return stored;
+    } catch (_) {}
+    return isRecord(fallback) ? fallback : {};
+  }
+
+  persistSection(file, value) {
+    const prior = this.writeQueues.get(file) || Promise.resolve();
+    const write = prior.catch(() => {}).then(() => this.saveData(file, value));
+    this.writeQueues.set(file, write.catch(() => {}));
+    return write;
+  }
+
+  async saveAppearance(raw) {
+    const next = pickAppearance(raw);
+    try {
+      await this.persistSection(APPEARANCE_FILE, next);
+    } catch (_) {
+      return false;
+    }
+    this.acceptedAppearance = next;
+    this.cfg = { ...this.acceptedAppearance, ...this.acceptedSync };
+    this.applyStyle(this.isLight);
+    this.mountEngine();
+    if (this.runtime) this.runtime.forceResync();
+    return true;
+  }
+
+  async saveSync(raw) {
+    const next = pickSync(raw);
+    const enabledChanged = next.syncEnabled !== this.acceptedSync.syncEnabled;
+    try {
+      await this.persistSection(SYNC_FILE, next);
+    } catch (_) {
+      return false;
+    }
+    this.acceptedSync = next;
+    this.cfg = { ...this.acceptedAppearance, ...this.acceptedSync };
+    if (this.runtime) {
+      try { await this.runtime.setConfig(next); } catch (_) {}
+    }
+    if (enabledChanged) this.mountEngine();
+    if (enabledChanged && this.runtime) this.runtime.forceResync();
+    return true;
   }
 
   destroyEngine() {
@@ -2639,187 +3947,30 @@ class AsciiSharksPlugin extends Plugin {
     if (staleCanvas) staleCanvas.remove();
   }
 
-  saveTimer = 0;
-
-  scheduleAutoSave() {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = 0;
-      this.saveData(CONFIG_FILE, this.cfg).catch(() => {});
-    }, 180);
-  }
-
   initSetting() {
-    let draft = { ...this.cfg };
-    const controls = {};
-
-    const makeRangeRow = (key, min, max, step, val, unit, onChange) => {
-      const wrap = document.createElement('div');
-      wrap.className = 'fn__size200';
-      wrap.style.display = 'flex';
-      wrap.style.flexDirection = 'column';
-      wrap.style.alignItems = 'stretch';
-      wrap.style.gap = '2px';
-      wrap.style.flexShrink = '0';
-
-      const label = document.createElement('div');
-      label.style.fontSize = '12px';
-      label.style.lineHeight = '1.2';
-      label.style.textAlign = 'center';
-      label.style.fontWeight = '600';
-      label.style.fontVariantNumeric = 'tabular-nums';
-      label.style.color = 'var(--b3-theme-on-surface)';
-      label.textContent = `${val}${unit}`;
-
-      const input = document.createElement('input');
-      input.type = 'range';
-      input.className = 'b3-slider';
-      input.style.width = '100%';
-      input.style.boxSizing = 'border-box';
-      input.min = String(min);
-      input.max = String(max);
-      input.step = String(step);
-      input.value = String(val);
-
-      input.addEventListener('input', () => {
-        const n = Number(input.value);
-        label.textContent = `${n}${unit}`;
-        onChange(n);
-      });
-      controls[key] = { set: (v) => { input.value = String(v); label.textContent = `${v}${unit}`; } };
-      wrap.appendChild(label);
-      wrap.appendChild(input);
-      return wrap;
+    const adapter = {
+      getAppearance: () => this.acceptedAppearance,
+      getSync: () => this.acceptedSync,
+      getSyncStatus: () => this.runtime.getState(),
+      subscribeSync: listener => this.runtime.subscribe(listener),
+      supportsSyncServer: () => this.runtime.supportsServer,
+      saveAppearance: next => this.saveAppearance(next),
+      saveSync: next => this.saveSync(next),
     };
-
-    const applyDraft = (rebuildEngine) => {
-      this.cfg = normalizeConfig(draft);
-      this.applyStyle(this.isLight);
-      this.scheduleAutoSave();
-      if (rebuildEngine) {
-        this.lastStitchSig = '';
-        this.mountEngine();
-        this.restartSyncLoop();
-      } else if (this.engine) {
-        this.engine.maxFps = this.cfg.fps;
-        this.engine.idleFps = this.cfg.fps;
-      }
-    };
-
+    this.settingsView = createSettingsView(adapter, document);
     this.setting = new Setting({
-      confirmCallback: () => {
-        this.cfg = normalizeConfig(draft);
-        this.saveData(CONFIG_FILE, this.cfg).catch(() => {});
-        this.applyStyle(this.isLight);
-        this.lastStitchSig = '';
-        this.mountEngine();
-        this.restartSyncLoop();
-      },
-      destroyCallback: () => {
-        draft = { ...this.cfg };
-      },
+      destroyCallback: () => this.settingsView?.onClose(),
     });
-
     this.setting.addItem({
-      title: '鲨鱼数量',
-      description: '同时游动的鲨鱼条数（1–8 条；跨屏同步时建议保持默认 5 条以与 Antigravity / DSH 完全一致）',
-      createActionElement: () => makeRangeRow('sharkCount', 1, 8, 1, draft.sharkCount, ' 条', (n) => {
-        draft.sharkCount = n;
-        applyDraft(true);
-      }),
+      title: '跨屏同步',
+      direction: 'row',
+      createActionElement: () => this.settingsView.syncElement,
     });
-
     this.setting.addItem({
-      title: '小鱼数量',
-      description: '伴游鱼群数量（0–200 条，0 表示只显示鲨鱼）',
-      createActionElement: () => makeRangeRow('fishCount', 0, 200, 5, draft.fishCount, ' 条', (n) => {
-        draft.fishCount = n;
-        applyDraft(true);
-      }),
-    });
-
-    this.setting.addItem({
-      title: '像素块密度（字符格子尺寸）',
-      description: '数值越小像素越细腻密集，数值越大越粗犷复古（6–14 px，默认 8 px）',
-      createActionElement: () => makeRangeRow('cellWidth', 6, 14, 1, draft.cellWidth, ' px', (n) => {
-        draft.cellWidth = n;
-        applyDraft(true);
-      }),
-    });
-
-    this.setting.addItem({
-      title: '刷新帧率',
-      description: '60 FPS 最丝滑；30 / 15 FPS 更省电',
-      createActionElement: () => {
-        const sel = document.createElement('select');
-        sel.className = 'b3-select fn__flex-center fn__size200';
-        for (const f of [60, 30, 15]) {
-          const opt = document.createElement('option');
-          opt.value = String(f);
-          opt.textContent = `${f} FPS`;
-          sel.appendChild(opt);
-        }
-        sel.value = String(draft.fps);
-        sel.addEventListener('change', () => {
-          draft.fps = Number(sel.value);
-          applyDraft(false);
-        });
-        controls.fps = { set: (v) => { sel.value = String(v); } };
-        return sel;
-      },
-    });
-
-    this.setting.addItem({
-      title: '鲨鱼背景不透明度',
-      description: '控制背景鲨鱼的深浅（30%–100%）',
-      createActionElement: () => makeRangeRow('opacity', 30, 100, 2, draft.opacity, '%', (n) => {
-        draft.opacity = n;
-        applyDraft(false);
-      }),
-    });
-
-    this.setting.addItem({
-      title: '正文阅读区遮罩不透明度',
-      description: '越高文字越清晰，越低越透出背后鲨鱼（40%–98%）',
-      createActionElement: () => makeRangeRow('paperOpacity', 40, 98, 2, draft.paperOpacity, '%', (n) => {
-        draft.paperOpacity = n;
-        applyDraft(false);
-      }),
-    });
-
-    this.setting.addItem({
-      title: '跨屏无缝衔接同步',
-      description: '自动连接本机守护进程，与 Antigravity / DeepSeek Harness 按左右窗口位置 0 像素拼接游动',
-      createActionElement: () => {
-        const sw = document.createElement('input');
-        sw.type = 'checkbox';
-        sw.className = 'b3-switch fn__flex-center';
-        sw.checked = Boolean(draft.syncEnabled);
-        sw.addEventListener('change', () => {
-          draft.syncEnabled = sw.checked;
-          applyDraft(true);
-        });
-        controls.syncEnabled = { set: (v) => { sw.checked = Boolean(v); } };
-        return sw;
-      },
-    });
-
-    this.setting.addItem({
-      title: '恢复默认设置',
-      description: '一键重置为默认参数（5 条鲨鱼、95 条小鱼、8 px、60 FPS）',
-      createActionElement: () => {
-        const btn = document.createElement('button');
-        btn.className = 'b3-button b3-button--outline fn__flex-center fn__size200';
-        btn.textContent = '恢复默认';
-        btn.addEventListener('click', () => {
-          draft = { ...DEFAULT_CONFIG };
-          for (const [k, ctrl] of Object.entries(controls)) {
-            if (ctrl && typeof ctrl.set === 'function') ctrl.set(draft[k]);
-          }
-          applyDraft(true);
-        });
-        return btn;
-      },
+      title: '画面',
+      description: '画面参数修改形成草稿，点击「保存」后生效；放弃只会丢弃草稿。',
+      direction: 'row',
+      createActionElement: () => this.settingsView.sceneElement,
     });
   }
 
@@ -2939,64 +4090,6 @@ class AsciiSharksPlugin extends Plugin {
         attributeFilter: ['data-theme-mode', 'data-light-theme', 'data-dark-theme'],
       });
     } catch (_) {}
-  }
-
-  async pollSyncBridge() {
-    if (!this.cfg.syncEnabled || document.hidden || !this.engine) return;
-    try {
-      const res = await fetch(SYNC_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: this.clientId,
-          appName: 'siyuan',
-          sx: typeof window.screenX === 'number' ? window.screenX : 0,
-          sy: typeof window.screenY === 'number' ? window.screenY : 0,
-          iw: window.innerWidth || 1280,
-          ih: window.innerHeight || 800,
-        }),
-      });
-      if (!res.ok) return;
-      const sync = await res.json();
-      if (!sync || !Number.isFinite(sync.seed) || !Number.isFinite(sync.epoch)) return;
-      const sig = `${sync.stitchSig || ''}|${sync.epoch}`;
-      if (sig !== this.lastStitchSig) {
-        this.lastStitchSig = sig;
-        if (typeof this.engine.resync === 'function') {
-          this.engine.resync(
-            sync.seed,
-            sync.epoch,
-            sync.worldWidth || 0,
-            sync.worldHeight || 0,
-            sync.originX || 0,
-            sync.originY || 0,
-            typeof sync.fixedViewX === 'number' ? sync.fixedViewX : null,
-            typeof sync.fixedViewY === 'number' ? sync.fixedViewY : null
-          );
-        }
-      }
-    } catch (_) {
-      // Daemon offline: keep running standalone seamlessly
-    }
-  }
-
-  stopSyncLoop(notifyDelete = false) {
-    if (this.syncTimer) {
-      clearInterval(this.syncTimer);
-      this.syncTimer = 0;
-    }
-    if (notifyDelete) {
-      try {
-        fetch(`${SYNC_URL}?id=${encodeURIComponent(this.clientId)}`, { method: 'DELETE' }).catch(() => {});
-      } catch (_) {}
-    }
-  }
-
-  restartSyncLoop() {
-    this.stopSyncLoop(!this.cfg.syncEnabled);
-    if (!this.cfg.syncEnabled) return;
-    this.pollSyncBridge();
-    this.syncTimer = setInterval(() => this.pollSyncBridge(), 2000);
   }
 }
 

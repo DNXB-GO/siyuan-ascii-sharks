@@ -1,23 +1,24 @@
 /*
  * SiYuan Note Plugin: ASCII Sharks Backdrop
- * Uses bundled window.__AGY_ASCII_SHARKS_ENGINE__ and optional localhost sync bridge (127.0.0.1:47621).
+ * Uses window.__AGY_ASCII_SHARKS_ENGINE__ and optional localhost sync bridge (127.0.0.1:47621).
  */
 const { Plugin, Setting } = require('siyuan');
+const {
+  DEFAULT_APPEARANCE,
+  DEFAULT_SYNC,
+  normalizeAppearanceConfig,
+  normalizeSyncPreferences,
+  pickAppearance,
+  pickSync,
+} = globalThis.__SIYUAN_ASCII_SHARKS_SETTINGS__;
+const { SyncRuntime } = globalThis.__SIYUAN_ASCII_SHARKS_RUNTIME__;
+const { createSettingsView } = globalThis.__SIYUAN_ASCII_SHARKS_SETTINGS_VIEW__;
 
 const CANVAS_ID = 'siyuan-ascii-sharks-canvas';
 const STYLE_ID = 'siyuan-ascii-sharks-style';
-const SYNC_URL = 'http://127.0.0.1:47621/sync';
-const CONFIG_FILE = 'config.json';
-
-const DEFAULT_CONFIG = {
-  sharkCount: 5,
-  fishCount: 95,
-  cellWidth: 8,
-  fps: 60,
-  opacity: 94,
-  paperOpacity: 84,
-  syncEnabled: false,
-};
+const APPEARANCE_FILE = 'appearance.json';
+const SYNC_FILE = 'sync.json';
+const LEGACY_FILE = 'config.json';
 
 const SHARK_POOL = [
   { kind: 'whale', size: 1.0 },
@@ -45,23 +46,8 @@ function detectLightMode() {
   return true;
 }
 
-function clampNum(v, lo, hi, fallback) {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(lo, Math.min(hi, n));
-}
-
-function normalizeConfig(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  return {
-    sharkCount: Math.round(clampNum(src.sharkCount, 1, 8, DEFAULT_CONFIG.sharkCount)),
-    fishCount: Math.round(clampNum(src.fishCount, 0, 200, DEFAULT_CONFIG.fishCount)),
-    cellWidth: Math.round(clampNum(src.cellWidth, 6, 14, DEFAULT_CONFIG.cellWidth)),
-    fps: [15, 30, 60].includes(Number(src.fps)) ? Number(src.fps) : DEFAULT_CONFIG.fps,
-    opacity: Math.round(clampNum(src.opacity, 30, 100, DEFAULT_CONFIG.opacity)),
-    paperOpacity: Math.round(clampNum(src.paperOpacity, 40, 98, DEFAULT_CONFIG.paperOpacity)),
-    syncEnabled: src.syncEnabled !== false,
-  };
+function isRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 class AsciiSharksPlugin extends Plugin {
@@ -69,33 +55,40 @@ class AsciiSharksPlugin extends Plugin {
   canvas = null;
   styleEl = null;
   themeObs = null;
-  syncTimer = 0;
-  clientId = 'siyuan:' + Math.random().toString(36).slice(2, 10);
-  lastStitchSig = '';
   isLight = true;
-  cfg = { ...DEFAULT_CONFIG };
+  cfg = { ...DEFAULT_APPEARANCE, ...DEFAULT_SYNC };
+  acceptedAppearance = { ...DEFAULT_APPEARANCE };
+  acceptedSync = { ...DEFAULT_SYNC };
+  writeQueues = new Map();
 
   async onload() {
-    try {
-      const saved = await this.loadData(CONFIG_FILE);
-      this.cfg = normalizeConfig(saved);
-    } catch (_) {
-      this.cfg = { ...DEFAULT_CONFIG };
-    }
+    const legacy = await this.loadSection(LEGACY_FILE, null);
+    const storedAppearance = await this.loadSection(APPEARANCE_FILE, legacy);
+    const storedSync = await this.loadSection(SYNC_FILE, legacy);
+    this.acceptedAppearance = normalizeAppearanceConfig(storedAppearance);
+    this.acceptedSync = normalizeSyncPreferences(storedSync);
+    this.cfg = { ...this.acceptedAppearance, ...this.acceptedSync };
     this.isLight = detectLightMode();
+
+    this.runtime = new SyncRuntime({
+      getEngine: () => this.engine,
+    });
     this.initSetting();
     this.applyStyle(this.isLight);
     this.mountEngine();
     this.watchThemeMode();
-    this.restartSyncLoop();
+    void this.runtime.setConfig(this.acceptedSync).catch(() => {});
   }
 
-  onunload() {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = 0;
+  async onunload() {
+    if (this.settingsView) {
+      this.settingsView.dispose();
+      this.settingsView = null;
     }
-    this.stopSyncLoop(true);
+    if (this.runtime) {
+      try { void this.runtime.stop(); } catch (_) {}
+      this.runtime = null;
+    }
     if (this.themeObs) {
       try { this.themeObs.disconnect(); } catch (_) {}
       this.themeObs = null;
@@ -107,6 +100,54 @@ class AsciiSharksPlugin extends Plugin {
     }
     const staleStyle = document.getElementById(STYLE_ID);
     if (staleStyle) staleStyle.remove();
+  }
+
+  async loadSection(name, fallback) {
+    try {
+      const stored = await this.loadData(name);
+      if (isRecord(stored) && Object.keys(stored).length > 0) return stored;
+    } catch (_) {}
+    return isRecord(fallback) ? fallback : {};
+  }
+
+  persistSection(file, value) {
+    const prior = this.writeQueues.get(file) || Promise.resolve();
+    const write = prior.catch(() => {}).then(() => this.saveData(file, value));
+    this.writeQueues.set(file, write.catch(() => {}));
+    return write;
+  }
+
+  async saveAppearance(raw) {
+    const next = pickAppearance(raw);
+    try {
+      await this.persistSection(APPEARANCE_FILE, next);
+    } catch (_) {
+      return false;
+    }
+    this.acceptedAppearance = next;
+    this.cfg = { ...this.acceptedAppearance, ...this.acceptedSync };
+    this.applyStyle(this.isLight);
+    this.mountEngine();
+    if (this.runtime) this.runtime.forceResync();
+    return true;
+  }
+
+  async saveSync(raw) {
+    const next = pickSync(raw);
+    const enabledChanged = next.syncEnabled !== this.acceptedSync.syncEnabled;
+    try {
+      await this.persistSection(SYNC_FILE, next);
+    } catch (_) {
+      return false;
+    }
+    this.acceptedSync = next;
+    this.cfg = { ...this.acceptedAppearance, ...this.acceptedSync };
+    if (this.runtime) {
+      try { await this.runtime.setConfig(next); } catch (_) {}
+    }
+    if (enabledChanged) this.mountEngine();
+    if (enabledChanged && this.runtime) this.runtime.forceResync();
+    return true;
   }
 
   destroyEngine() {
@@ -122,187 +163,30 @@ class AsciiSharksPlugin extends Plugin {
     if (staleCanvas) staleCanvas.remove();
   }
 
-  saveTimer = 0;
-
-  scheduleAutoSave() {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = 0;
-      this.saveData(CONFIG_FILE, this.cfg).catch(() => {});
-    }, 180);
-  }
-
   initSetting() {
-    let draft = { ...this.cfg };
-    const controls = {};
-
-    const makeRangeRow = (key, min, max, step, val, unit, onChange) => {
-      const wrap = document.createElement('div');
-      wrap.className = 'fn__size200';
-      wrap.style.display = 'flex';
-      wrap.style.flexDirection = 'column';
-      wrap.style.alignItems = 'stretch';
-      wrap.style.gap = '2px';
-      wrap.style.flexShrink = '0';
-
-      const label = document.createElement('div');
-      label.style.fontSize = '12px';
-      label.style.lineHeight = '1.2';
-      label.style.textAlign = 'center';
-      label.style.fontWeight = '600';
-      label.style.fontVariantNumeric = 'tabular-nums';
-      label.style.color = 'var(--b3-theme-on-surface)';
-      label.textContent = `${val}${unit}`;
-
-      const input = document.createElement('input');
-      input.type = 'range';
-      input.className = 'b3-slider';
-      input.style.width = '100%';
-      input.style.boxSizing = 'border-box';
-      input.min = String(min);
-      input.max = String(max);
-      input.step = String(step);
-      input.value = String(val);
-
-      input.addEventListener('input', () => {
-        const n = Number(input.value);
-        label.textContent = `${n}${unit}`;
-        onChange(n);
-      });
-      controls[key] = { set: (v) => { input.value = String(v); label.textContent = `${v}${unit}`; } };
-      wrap.appendChild(label);
-      wrap.appendChild(input);
-      return wrap;
+    const adapter = {
+      getAppearance: () => this.acceptedAppearance,
+      getSync: () => this.acceptedSync,
+      getSyncStatus: () => this.runtime.getState(),
+      subscribeSync: listener => this.runtime.subscribe(listener),
+      supportsSyncServer: () => this.runtime.supportsServer,
+      saveAppearance: next => this.saveAppearance(next),
+      saveSync: next => this.saveSync(next),
     };
-
-    const applyDraft = (rebuildEngine) => {
-      this.cfg = normalizeConfig(draft);
-      this.applyStyle(this.isLight);
-      this.scheduleAutoSave();
-      if (rebuildEngine) {
-        this.lastStitchSig = '';
-        this.mountEngine();
-        this.restartSyncLoop();
-      } else if (this.engine) {
-        this.engine.maxFps = this.cfg.fps;
-        this.engine.idleFps = this.cfg.fps;
-      }
-    };
-
+    this.settingsView = createSettingsView(adapter, document);
     this.setting = new Setting({
-      confirmCallback: () => {
-        this.cfg = normalizeConfig(draft);
-        this.saveData(CONFIG_FILE, this.cfg).catch(() => {});
-        this.applyStyle(this.isLight);
-        this.lastStitchSig = '';
-        this.mountEngine();
-        this.restartSyncLoop();
-      },
-      destroyCallback: () => {
-        draft = { ...this.cfg };
-      },
+      destroyCallback: () => this.settingsView?.onClose(),
     });
-
     this.setting.addItem({
-      title: '鲨鱼数量',
-      description: '同时游动的鲨鱼条数（1–8 条；跨屏同步时建议保持默认 5 条以与 Antigravity / DSH 完全一致）',
-      createActionElement: () => makeRangeRow('sharkCount', 1, 8, 1, draft.sharkCount, ' 条', (n) => {
-        draft.sharkCount = n;
-        applyDraft(true);
-      }),
+      title: '跨屏同步',
+      direction: 'row',
+      createActionElement: () => this.settingsView.syncElement,
     });
-
     this.setting.addItem({
-      title: '小鱼数量',
-      description: '伴游鱼群数量（0–200 条，0 表示只显示鲨鱼）',
-      createActionElement: () => makeRangeRow('fishCount', 0, 200, 5, draft.fishCount, ' 条', (n) => {
-        draft.fishCount = n;
-        applyDraft(true);
-      }),
-    });
-
-    this.setting.addItem({
-      title: '像素块密度（字符格子尺寸）',
-      description: '数值越小像素越细腻密集，数值越大越粗犷复古（6–14 px，默认 8 px）',
-      createActionElement: () => makeRangeRow('cellWidth', 6, 14, 1, draft.cellWidth, ' px', (n) => {
-        draft.cellWidth = n;
-        applyDraft(true);
-      }),
-    });
-
-    this.setting.addItem({
-      title: '刷新帧率',
-      description: '60 FPS 最丝滑；30 / 15 FPS 更省电',
-      createActionElement: () => {
-        const sel = document.createElement('select');
-        sel.className = 'b3-select fn__flex-center fn__size200';
-        for (const f of [60, 30, 15]) {
-          const opt = document.createElement('option');
-          opt.value = String(f);
-          opt.textContent = `${f} FPS`;
-          sel.appendChild(opt);
-        }
-        sel.value = String(draft.fps);
-        sel.addEventListener('change', () => {
-          draft.fps = Number(sel.value);
-          applyDraft(false);
-        });
-        controls.fps = { set: (v) => { sel.value = String(v); } };
-        return sel;
-      },
-    });
-
-    this.setting.addItem({
-      title: '鲨鱼背景不透明度',
-      description: '控制背景鲨鱼的深浅（30%–100%）',
-      createActionElement: () => makeRangeRow('opacity', 30, 100, 2, draft.opacity, '%', (n) => {
-        draft.opacity = n;
-        applyDraft(false);
-      }),
-    });
-
-    this.setting.addItem({
-      title: '正文阅读区遮罩不透明度',
-      description: '越高文字越清晰，越低越透出背后鲨鱼（40%–98%）',
-      createActionElement: () => makeRangeRow('paperOpacity', 40, 98, 2, draft.paperOpacity, '%', (n) => {
-        draft.paperOpacity = n;
-        applyDraft(false);
-      }),
-    });
-
-    this.setting.addItem({
-      title: '跨屏无缝衔接同步',
-      description: '自动连接本机守护进程，与 Antigravity / DeepSeek Harness 按左右窗口位置 0 像素拼接游动',
-      createActionElement: () => {
-        const sw = document.createElement('input');
-        sw.type = 'checkbox';
-        sw.className = 'b3-switch fn__flex-center';
-        sw.checked = Boolean(draft.syncEnabled);
-        sw.addEventListener('change', () => {
-          draft.syncEnabled = sw.checked;
-          applyDraft(true);
-        });
-        controls.syncEnabled = { set: (v) => { sw.checked = Boolean(v); } };
-        return sw;
-      },
-    });
-
-    this.setting.addItem({
-      title: '恢复默认设置',
-      description: '一键重置为默认参数（5 条鲨鱼、95 条小鱼、8 px、60 FPS）',
-      createActionElement: () => {
-        const btn = document.createElement('button');
-        btn.className = 'b3-button b3-button--outline fn__flex-center fn__size200';
-        btn.textContent = '恢复默认';
-        btn.addEventListener('click', () => {
-          draft = { ...DEFAULT_CONFIG };
-          for (const [k, ctrl] of Object.entries(controls)) {
-            if (ctrl && typeof ctrl.set === 'function') ctrl.set(draft[k]);
-          }
-          applyDraft(true);
-        });
-        return btn;
-      },
+      title: '画面',
+      description: '画面参数修改形成草稿，点击「保存」后生效；放弃只会丢弃草稿。',
+      direction: 'row',
+      createActionElement: () => this.settingsView.sceneElement,
     });
   }
 
@@ -422,64 +306,6 @@ class AsciiSharksPlugin extends Plugin {
         attributeFilter: ['data-theme-mode', 'data-light-theme', 'data-dark-theme'],
       });
     } catch (_) {}
-  }
-
-  async pollSyncBridge() {
-    if (!this.cfg.syncEnabled || document.hidden || !this.engine) return;
-    try {
-      const res = await fetch(SYNC_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: this.clientId,
-          appName: 'siyuan',
-          sx: typeof window.screenX === 'number' ? window.screenX : 0,
-          sy: typeof window.screenY === 'number' ? window.screenY : 0,
-          iw: window.innerWidth || 1280,
-          ih: window.innerHeight || 800,
-        }),
-      });
-      if (!res.ok) return;
-      const sync = await res.json();
-      if (!sync || !Number.isFinite(sync.seed) || !Number.isFinite(sync.epoch)) return;
-      const sig = `${sync.stitchSig || ''}|${sync.epoch}`;
-      if (sig !== this.lastStitchSig) {
-        this.lastStitchSig = sig;
-        if (typeof this.engine.resync === 'function') {
-          this.engine.resync(
-            sync.seed,
-            sync.epoch,
-            sync.worldWidth || 0,
-            sync.worldHeight || 0,
-            sync.originX || 0,
-            sync.originY || 0,
-            typeof sync.fixedViewX === 'number' ? sync.fixedViewX : null,
-            typeof sync.fixedViewY === 'number' ? sync.fixedViewY : null
-          );
-        }
-      }
-    } catch (_) {
-      // Daemon offline: keep running standalone seamlessly
-    }
-  }
-
-  stopSyncLoop(notifyDelete = false) {
-    if (this.syncTimer) {
-      clearInterval(this.syncTimer);
-      this.syncTimer = 0;
-    }
-    if (notifyDelete) {
-      try {
-        fetch(`${SYNC_URL}?id=${encodeURIComponent(this.clientId)}`, { method: 'DELETE' }).catch(() => {});
-      } catch (_) {}
-    }
-  }
-
-  restartSyncLoop() {
-    this.stopSyncLoop(!this.cfg.syncEnabled);
-    if (!this.cfg.syncEnabled) return;
-    this.pollSyncBridge();
-    this.syncTimer = setInterval(() => this.pollSyncBridge(), 2000);
   }
 }
 

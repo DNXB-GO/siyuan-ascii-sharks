@@ -16,14 +16,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Build index.js and package.zip
+      - name: Verify release tag matches manifest
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          cat src/ascii_sharks_engine.js > index.js
-          printf '\n' >> index.js
-          cat src/plugin.js >> index.js
+          node -e 'const plugin = require("./plugin.json"); const expected = `v${plugin.version}`; if (process.env.RELEASE_TAG !== expected) { console.error(`Tag ${process.env.RELEASE_TAG} does not match plugin.json version ${plugin.version}`); process.exit(1); }'
+      - name: Test and build the release archive
+        run: |
+          node --test tests/*.test.js
+          bash ./build_and_install.sh --zip-only
           node --check index.js
-          zip -r package.zip plugin.json index.js README.md icon.png preview.png LICENSE docs
+          unzip -t package.zip
       - name: Upload package.zip to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: package.zip
+          generate_release_notes: true

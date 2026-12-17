@@ -2,7 +2,7 @@
   "name": "siyuan-ascii-sharks",
   "author": "DNXB-GO",
   "url": "https://github.com/DNXB-GO/siyuan-ascii-sharks",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minAppVersion": "3.0.0",
   "backends": [
     "all"
@@ -19,8 +19,8 @@
     "zh-CN": "ASCII 鲨鱼动态背景"
   },
   "description": {
-    "default": "轻量级 60 FPS 纯字符 ASCII 鲨鱼实时动态背景，自动适配思源浅色与深色主题，支持自定义鲨鱼数量、像素块密度、帧率与正文透明度。",
-    "zh-CN": "轻量级 60 FPS 纯字符 ASCII 鲨鱼实时动态背景，自动适配思源浅色与深色主题，支持自定义鲨鱼数量、像素块密度、帧率与正文透明度。"
+    "default": "轻量级 60 FPS 纯字符 ASCII 鲨鱼实时动态背景，自动适配思源浅色与深色主题，支持草稿式画面设置与跨窗口本机同步。",
+    "zh-CN": "轻量级 60 FPS 纯字符 ASCII 鲨鱼实时动态背景，自动适配思源浅色与深色主题，支持草稿式画面设置与跨窗口本机同步。"
   },
   "readme": {
     "default": "README.md",
