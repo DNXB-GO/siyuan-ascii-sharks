@@ -17,7 +17,7 @@ Native SiYuan Note plugin (`siyuan-ascii-sharks`) providing a lightweight 60 FPS
 - `tests/` — `node --test` coverage for normalization, protocol, ownership, conflicts, cleanup.
 - `plugin.json` — Official SiYuan Marketplace manifest (`name` must match repo name `siyuan-ascii-sharks`; `zh-CN` & `default` localization).
 - `icon.png` — `160x160` PNG, must stay `<= 64 KiB` for Bazaar CI.
-- `preview.webp` — `1024x512` (2:1) animated WebP marketplace cover for the wide, center-cropped preview pane (light/dark demo, 48 frames, crop-safe content), must stay `<= 512 KiB` for Bazaar CI; GIF is not an accepted preview format.
+- `preview-multiscreen.webp` — `1024x512` (2:1) animated WebP marketplace cover recorded from the real engine: four shark species at distinct real-time speeds and paths across three displays, 88 frames. The versioned filename avoids stale CDN/browser caches; it must stay `<= 512 KiB` for Bazaar CI. GIF is not an accepted preview format.
 - `docs/` — Animated preview GIFs (`demo-light.gif`, `demo-dark.gif`) and WeChat donation QR (`donate-wechat.jpg`).
 - `.github/workflows/release.yml` — Pushing a `v*` tag automatically builds `index.js` + `package.zip` and publishes a GitHub Release.
 
