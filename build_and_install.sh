@@ -16,7 +16,7 @@ node --check "$OUT_INDEX"
 
 # Build SiYuan Bazaar release archive (package.zip with files at zip root)
 rm -f "$OUT_ZIP"
-(cd "$ROOT_DIR" && zip -q -r "$OUT_ZIP" plugin.json index.js README.md icon.png preview.png LICENSE docs)
+(cd "$ROOT_DIR" && zip -q -r "$OUT_ZIP" plugin.json index.js README.md icon.png preview.webp LICENSE docs)
 
 echo "[siyuan-ascii-sharks] Built $OUT_ZIP ($(du -h "$OUT_ZIP" | awk '{print $1}'))"
 
@@ -28,7 +28,7 @@ if [[ "${1:-}" != "--zip-only" ]]; then
   cp "$ROOT_DIR/index.js" "$TARGET_DIR/index.js"
   cp "$ROOT_DIR/README.md" "$TARGET_DIR/README.md"
   cp "$ROOT_DIR/icon.png" "$TARGET_DIR/icon.png"
-  cp "$ROOT_DIR/preview.png" "$TARGET_DIR/preview.png"
+  cp "$ROOT_DIR/preview.webp" "$TARGET_DIR/preview.webp"
   cp "$ROOT_DIR/LICENSE" "$TARGET_DIR/LICENSE"
   cp -R "$ROOT_DIR/docs" "$TARGET_DIR/docs"
   echo "[siyuan-ascii-sharks] Copied real files to $TARGET_DIR"

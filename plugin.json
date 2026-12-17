@@ -2,7 +2,7 @@
   "name": "siyuan-ascii-sharks",
   "author": "DNXB-GO",
   "url": "https://github.com/DNXB-GO/siyuan-ascii-sharks",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "minAppVersion": "3.0.0",
   "backends": [
     "all"
@@ -27,7 +27,7 @@
     "zh-CN": "README.md"
   },
   "icon": "icon.png",
-  "preview": "preview.png",
+  "preview": "preview.webp",
   "keywords": [
     "ASCII",
     "鲨鱼",
